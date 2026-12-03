@@ -1,39 +1,246 @@
-name: Build JSON
-
+name: build
 on:
+  workflow_dispatch:
   push:
-    branches:
-      - main
-  schedule:
-    # * is a special character in YAML so you have to quote this string
-    - cron:  '0 * * * *'
-
 jobs:
   build:
-
     runs-on: ubuntu-latest
-
     steps:
-    - uses: actions/checkout@v4
-    - name: Set up Python 3.12
-      uses: actions/setup-python@v5
-      with:
-        python-version: '3.12'
-    - name: Install dependencies
-      run: |
-        python -m pip install --upgrade pip
-        pip install PyGithub
-    - name: Run script and commit changes
-      run: |
-        python release.py
-        echo "Setting up git credentials..."
-        git remote set-url origin https://x-access-token:"$GITHUB_TOKEN"@github.com/"$GITHUB_REPOSITORY".git
-        git config --global user.email "actions@github.com"
-        git config --global user.name "actions"
-        echo "Git credentials configured."
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Criar projeto e compilar
+        run: |
+          cat > ModMenu.csproj <<'EOF'
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup>
+              <TargetFramework>netstandard2.0</TargetFramework>
+              <AssemblyName>ModMenu</AssemblyName>
+              <LangVersion>8.0</LangVersion>
+              <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+            </PropertyGroup>
+            <ItemGroup>
+              <Compile Include="ModMenu.cs" />
+              <PackageReference Include="UnityEngine.Modules" Version="2021.3.*" />
+            </ItemGroup>
+          </Project>
+          EOF
+          cat > ModMenu.cs <<'EOF'
+          using System;
+          using System.Collections;
+          using System.Collections.Generic;
+          using System.IO;
+          using UnityEngine;
+          using UnityEngine.Networking;
 
-        git checkout main
-        git add .
-        git commit -m "Automatic update of data" && git push --set-upstream origin main || true
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          namespace UMS
+          {
+              [Serializable]
+              public class Cfg { public bool freecam, doublejump, fps, fly, lowgrav; public float speed = 1f; }
+
+              public static class Boot
+              {
+                  [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
+                  public static void Init()
+                  {
+                      if (GameObject.Find("UMS_Runner") != null) return;
+                      var go = new GameObject("UMS_Runner");
+                      UnityEngine.Object.DontDestroyOnLoad(go);
+                      go.AddComponent<Runner>();
+                  }
+              }
+
+              public class Runner : MonoBehaviour
+              {
+                  Cfg c = new Cfg();
+                  bool open, jumpReq, upHeld, downHeld;
+                  Vector3 g0;
+
+                  // jogador (pulo duplo)
+                  Transform pl; CharacterController cc; Rigidbody rb;
+                  float nextFind, vy; int jumps;
+
+                  // câmera livre
+                  bool fcOn; Camera cam; Transform camParent; Vector3 camPos; Quaternion camRot;
+                  readonly List<MonoBehaviour> disabled = new List<MonoBehaviour>();
+                  float yaw, pitch;
+                  int mvId = -1, lkId = -1; Vector2 mvStart, mv, lk;
+
+                  IEnumerator Start()
+                  {
+                      string p = Application.streamingAssetsPath + "/ums_mods.json", t = null;
+                      if (p.Contains("://"))
+                      {
+                          using (var r = UnityWebRequest.Get(p))
+                          {
+                              yield return r.SendWebRequest();
+                              if (string.IsNullOrEmpty(r.error)) t = r.downloadHandler.text;
+                          }
+                      }
+                      else if (File.Exists(p)) t = File.ReadAllText(p);
+                      if (!string.IsNullOrEmpty(t)) { try { JsonUtility.FromJsonOverwrite(t, c); } catch { } }
+                      g0 = Physics.gravity; ApplyGrav();
+                      if (c.fps) { QualitySettings.vSyncCount = 0; Application.targetFrameRate = 60; }
+                      SetFree(c.freecam);
+                  }
+
+                  void Update()
+                  {
+                      if (Time.timeScale > 0f) Time.timeScale = c.speed;
+                      if (c.doublejump) DoubleJump();
+                      if (c.fly) Fly();
+                  }
+
+                  void ApplyGrav() { Physics.gravity = c.lowgrav ? g0 * 0.3f : g0; }
+
+                  // ---------- VOAR ----------
+                  // Rigidbody: gravidade desligada, ▲/▼ (ou E/Q) sobem e descem.
+                  // CharacterController: segure ▲ para subir (a gravidade do jogo continua agindo).
+                  void Fly()
+                  {
+                      if (pl == null) { if (Time.unscaledTime > nextFind) { nextFind = Time.unscaledTime + 2f; FindPlayer(); } return; }
+                      float up = (upHeld ? 1 : 0) - (downHeld ? 1 : 0) + (Input.GetKey(KeyCode.E) ? 1 : 0) - (Input.GetKey(KeyCode.Q) ? 1 : 0);
+                      if (rb != null && cc == null) { rb.useGravity = false; var v = rb.velocity; v.y = up * 8f; rb.velocity = v; }
+                      else if (cc != null && up != 0) cc.Move(Vector3.up * up * 8f * Time.deltaTime);
+                  }
+
+                  // ---------- PULO DUPLO ----------
+                  void FindPlayer()
+                  {
+                      var go = GameObject.FindWithTag("Player");
+                      if (go != null) { pl = go.transform; cc = go.GetComponentInChildren<CharacterController>(); rb = go.GetComponentInChildren<Rigidbody>(); return; }
+                      cc = FindObjectOfType<CharacterController>();
+                      if (cc != null) { pl = cc.transform; rb = null; return; }
+                      foreach (var r in FindObjectsOfType<Rigidbody>())
+                          if (!r.isKinematic) { rb = r; pl = r.transform; return; }
+                  }
+
+                  bool Grounded()
+                  {
+                      if (cc != null) return cc.isGrounded;
+                      return Physics.Raycast(pl.position + Vector3.up * 0.2f, Vector3.down, 0.6f);
+                  }
+
+                  void DoubleJump()
+                  {
+                      if (pl == null) { if (Time.unscaledTime > nextFind) { nextFind = Time.unscaledTime + 2f; FindPlayer(); } return; }
+                      bool g = Grounded();
+                      if (g) jumps = 0;
+                      bool press = Input.GetKeyDown(KeyCode.Space) || jumpReq;
+                      jumpReq = false;
+                      if (!g && press && jumps < 1)
+                      {
+                          jumps++; vy = 7f;
+                          if (rb != null && cc == null) { var v = rb.velocity; v.y = 7f; rb.velocity = v; }
+                      }
+                      if (cc != null && vy > 0f) { cc.Move(Vector3.up * vy * Time.deltaTime); vy -= 25f * Time.deltaTime; }
+                  }
+
+                  // ---------- CÂMERA LIVRE ----------
+                  void SetFree(bool on)
+                  {
+                      c.freecam = on;
+                      if (on == fcOn) return;
+                      if (on)
+                      {
+                          cam = Camera.main;
+                          if (cam == null) { c.freecam = false; return; }
+                          var tr = cam.transform;
+                          camParent = tr.parent; camPos = tr.position; camRot = tr.rotation;
+                          disabled.Clear();
+                          foreach (var m in cam.GetComponents<MonoBehaviour>())
+                              if (m != null && m.enabled) { m.enabled = false; disabled.Add(m); }
+                          tr.SetParent(null, true);
+                          var e = tr.eulerAngles; yaw = e.y; pitch = e.x > 180 ? e.x - 360 : e.x;
+                          fcOn = true;
+                      }
+                      else
+                      {
+                          fcOn = false;
+                          if (cam != null)
+                          {
+                              cam.transform.SetParent(camParent, true);
+                              cam.transform.SetPositionAndRotation(camPos, camRot);
+                          }
+                          foreach (var m in disabled) if (m != null) m.enabled = true;
+                          disabled.Clear();
+                      }
+                  }
+
+                  void ReadTouches()
+                  {
+                      foreach (var t in Input.touches)
+                      {
+                          if (t.phase == TouchPhase.Began)
+                          {
+                              if (t.position.x < Screen.width * 0.5f && mvId < 0) { mvId = t.fingerId; mvStart = t.position; }
+                              else if (lkId < 0) lkId = t.fingerId;
+                          }
+                          else if (t.phase == TouchPhase.Ended || t.phase == TouchPhase.Canceled)
+                          {
+                              if (t.fingerId == mvId) { mvId = -1; mv = Vector2.zero; }
+                              if (t.fingerId == lkId) { lkId = -1; }
+                          }
+                          else
+                          {
+                              if (t.fingerId == mvId) mv = Vector2.ClampMagnitude((t.position - mvStart) / (Screen.height * 0.12f), 1f);
+                              if (t.fingerId == lkId) lk += t.deltaPosition * 0.15f;
+                          }
+                      }
+                  }
+
+                  void LateUpdate()
+                  {
+                      if (!fcOn) { upHeld = downHeld = false; return; }
+                      if (cam == null) { fcOn = false; c.freecam = false; return; }
+                      ReadTouches();
+                      float dt = Time.unscaledDeltaTime;
+                      Vector3 dir = new Vector3(mv.x, 0, mv.y);
+                      dir.x += Input.GetAxisRaw("Horizontal"); dir.z += Input.GetAxisRaw("Vertical");
+                      float up = (upHeld ? 1 : 0) - (downHeld ? 1 : 0) + (Input.GetKey(KeyCode.E) ? 1 : 0) - (Input.GetKey(KeyCode.Q) ? 1 : 0);
+                      if (Input.GetMouseButton(1)) lk += new Vector2(Input.GetAxis("Mouse X"), Input.GetAxis("Mouse Y")) * 3f;
+                      yaw += lk.x; pitch = Mathf.Clamp(pitch - lk.y, -89f, 89f); lk = Vector2.zero;
+                      var tr = cam.transform;
+                      tr.rotation = Quaternion.Euler(pitch, yaw, 0);
+                      float spd = (Input.GetKey(KeyCode.LeftShift) ? 30f : 10f);
+                      tr.position += (tr.rotation * dir + Vector3.up * up) * spd * dt;
+                      upHeld = downHeld = false;
+                  }
+
+                  // ---------- MENU ----------
+                  void OnGUI()
+                  {
+                      float s = Mathf.Max(1f, Screen.height / 540f);
+                      GUI.matrix = Matrix4x4.Scale(new Vector3(s, s, 1));
+                      float W = Screen.width / s, H = Screen.height / s;
+                      if (GUI.Button(new Rect(4, 4, 44, 28), "UMS")) open = !open;
+                      if (open)
+                      {
+                          GUI.Box(new Rect(4, 36, 210, 200), "Mods");
+                          bool f = GUI.Toggle(new Rect(12, 60, 190, 24), c.freecam, "Câmera livre");
+                          if (f != c.freecam) SetFree(f);
+                          c.doublejump = GUI.Toggle(new Rect(12, 84, 190, 24), c.doublejump, "Pulo duplo");
+                          bool fp = GUI.Toggle(new Rect(12, 108, 190, 24), c.fps, "Destravar 60 FPS");
+                          if (fp != c.fps) { c.fps = fp; Application.targetFrameRate = fp ? 60 : -1; }
+                          bool fl = GUI.Toggle(new Rect(12, 132, 190, 24), c.fly, "Voar");
+                          if (fl != c.fly) { c.fly = fl; if (!fl && rb != null) rb.useGravity = true; }
+                          bool lg = GUI.Toggle(new Rect(12, 156, 190, 24), c.lowgrav, "Gravidade baixa");
+                          if (lg != c.lowgrav) { c.lowgrav = lg; ApplyGrav(); }
+                          GUI.Label(new Rect(12, 180, 190, 20), "Velocidade: " + c.speed.ToString("0.00") + "x");
+                          c.speed = GUI.HorizontalSlider(new Rect(12, 204, 190, 20), c.speed, 0.25f, 4f);
+                      }
+                      if (fcOn || c.fly)
+                      {
+                          if (GUI.RepeatButton(new Rect(4, H - 120, 50, 50), "▲")) upHeld = true;
+                          if (GUI.RepeatButton(new Rect(4, H - 64, 50, 50), "▼")) downHeld = true;
+                      }
+                      if (c.doublejump && GUI.Button(new Rect(W - 90, H - 70, 80, 56), "PULO")) jumpReq = true;
+                  }
+              }
+          }
+          EOF
+          dotnet build ModMenu.csproj -c Release -o out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ModMenu
+          path: out/ModMenu.dll
